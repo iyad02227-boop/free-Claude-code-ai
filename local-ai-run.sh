@@ -2,10 +2,10 @@
 # ==============================================================================
 # Colab & Local AI Gateway — Smart GPU Runner for Claude Code & IDEs
 # ==============================================================================
-# Auto-installs dependencies, profiles GPU/RAM/CPU, runs Ollama 100% on GPU,
-# translates & spoofs Anthropic Claude APIs cleanly (zero "non-Anthropic"
-# model errors), exposes via Cloudflare Quick Tunnel, and outputs ready-to-run
-# Windows or Linux setup commands.
+# Auto-installs dependencies (Ollama, Node.js 18+, clayd), profiles GPU/RAM/CPU,
+# runs Ollama 100% on GPU, translates & spoofs Anthropic Claude APIs cleanly
+# (zero "non-Anthropic" model errors), exposes via clayd tunnel, and outputs
+# ready-to-run Windows or Linux setup commands.
 # ==============================================================================
 
 set -euo pipefail
@@ -16,11 +16,19 @@ OLLAMA_INTERNAL_PORT="${OLLAMA_INTERNAL_PORT:-11435}"
 KEEP_ALIVE="${OLLAMA_KEEP_ALIVE:-24h}"
 AUTO_MODE=0
 
+# clayd Tunnel Configuration
+CLAYD_RELAY="${CLAYD_RELAY:-https://clayd-rust.vercel.app}"
+CLAYD_DOWNLOAD_URL="https://clayd-rust.vercel.app/downloads/clayd-linux-x64-1.0.0.tar.gz"
+CLAYD_API_KEY="${CLAYD_API_KEY:-clayd_eyJ2IjoxLCJ1IjoiaXlhZCIsImUiOiJpeWFkMDIyMjdAZ21haWwuY29tIiwicCI6Indnc1pqUUhCREszRDNDZWVTWlllYVEiLCJpYXQiOjE3OTYwNTQxMTc3MTB9.Qiv_cANtPCdbHMINu6v8NokPlmHShUyMyF6c0dbj0lU}"
+CLAYD_NAME="${CLAYD_NAME:-}"
+CLAYD_NAME_FILE="${HOME}/.clayd_gateway_name"
+export PATH="${HOME}/.local/bin:${PATH}"
+
 SELECTED_MODEL=""
 CONTEXT_LENGTH="16384"
 PLATFORM_CHOICE=""
 
-TUNNEL_LOG="/tmp/cloudflared.log"
+TUNNEL_LOG="/tmp/clayd.log"
 OLLAMA_LOG="/tmp/ollama.log"
 PROXY_LOG="/tmp/claude_gateway_proxy.log"
 PROXY_SCRIPT="/tmp/claude_ollama_gateway.py"
@@ -28,6 +36,8 @@ PROXY_SCRIPT="/tmp/claude_ollama_gateway.py"
 TUNNEL_PID=""
 PROXY_PID=""
 TUNNEL_URL=""
+TUNNEL_BASE_URL=""
+CLEANUP_DONE=0
 
 # Hardware globals
 GPU_COUNT=0
@@ -70,18 +80,34 @@ print_banner() {
 }
 
 cleanup() {
-    echo ""
-    log_warn "Shutting down Gateway Proxy and Cloudflare Tunnel..."
+    local exit_code=$?
+    if (( CLEANUP_DONE == 1 )); then
+        return
+    fi
+    CLEANUP_DONE=1
+    trap - EXIT INT TERM
+
     if [[ -n "${TUNNEL_PID}" ]] && kill -0 "${TUNNEL_PID}" 2>/dev/null; then
-        kill "${TUNNEL_PID}" 2>/dev/null || true
+        echo ""
+        log_warn "Stopping clayd tunnel gracefully (SIGINT)..."
+        kill -INT "${TUNNEL_PID}" 2>/dev/null || true
+        for _ in $(seq 1 20); do
+            kill -0 "${TUNNEL_PID}" 2>/dev/null || break
+            sleep 0.2
+        done
+        if kill -0 "${TUNNEL_PID}" 2>/dev/null; then
+            kill -KILL -- "-${TUNNEL_PID}" 2>/dev/null || kill -KILL "${TUNNEL_PID}" 2>/dev/null || true
+        fi
     fi
+
     if [[ -n "${PROXY_PID}" ]] && kill -0 "${PROXY_PID}" 2>/dev/null; then
-        kill "${PROXY_PID}" 2>/dev/null || true
+        kill -TERM "${PROXY_PID}" 2>/dev/null || true
     fi
-    log_info "Session ended. Ollama stays running in background."
-    exit 0
+
+    exit "${exit_code}"
 }
-trap cleanup INT TERM
+trap cleanup EXIT
+trap 'exit 0' INT TERM
 
 # --- Parse Minimal CLI Arguments (Interactive by default, or --auto) ----------
 while [[ $# -gt 0 ]]; do
@@ -102,6 +128,71 @@ while [[ $# -gt 0 ]]; do
             ;;
     esac
 done
+
+# --- Validate PORT & clayd NAME early -----------------------------------------
+is_reserved_clayd_name() {
+    case "$1" in
+        control|health|admin|api|app|signup|login|download|list|stop) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+validate_clayd_name() {
+    local name="$1"
+    if [[ ! "${name}" =~ ^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$ ]]; then
+        return 1
+    fi
+    if is_reserved_clayd_name "${name}"; then
+        return 1
+    fi
+    return 0
+}
+
+validate_port_and_name() {
+    if [[ ! "${GATEWAY_PORT}" =~ ^[0-9]+$ ]] || (( GATEWAY_PORT < 1 || GATEWAY_PORT > 65535 )); then
+        log_error "Invalid GATEWAY_PORT '${GATEWAY_PORT}'. Must be an integer 1..65535."
+        exit 1
+    fi
+    if [[ ! "${OLLAMA_INTERNAL_PORT}" =~ ^[0-9]+$ ]] || (( OLLAMA_INTERNAL_PORT < 1 || OLLAMA_INTERNAL_PORT > 65535 )) || (( OLLAMA_INTERNAL_PORT == GATEWAY_PORT )); then
+        log_error "Invalid OLLAMA_INTERNAL_PORT '${OLLAMA_INTERNAL_PORT}'."
+        exit 1
+    fi
+    if [[ -z "${CLAYD_API_KEY}" ]]; then
+        log_error "CLAYD_API_KEY is empty. A valid clayd API key is required."
+        exit 1
+    fi
+
+    if [[ -n "${CLAYD_NAME}" ]]; then
+        CLAYD_NAME="$(echo "${CLAYD_NAME}" | tr '[:upper:]' '[:lower:]')"
+        if ! validate_clayd_name "${CLAYD_NAME}"; then
+            log_error "Invalid or reserved clayd name '${CLAYD_NAME}'."
+            log_error "Allowed: 1-63 lowercase [a-z0-9-], start/end alnum, not reserved (control,health,admin,api,app,signup,login,download,list,stop)."
+            exit 1
+        fi
+    else
+        if [[ -s "${CLAYD_NAME_FILE}" ]]; then
+            local saved
+            saved="$(tr '[:upper:]' '[:lower:]' < "${CLAYD_NAME_FILE}" | tr -d '[:space:]')"
+            if validate_clayd_name "${saved}"; then
+                CLAYD_NAME="${saved}"
+            fi
+        fi
+        if [[ -z "${CLAYD_NAME}" ]]; then
+            local seed suffix
+            seed="$(cat /etc/machine-id 2>/dev/null || hostname 2>/dev/null || echo "colab")-$(id -un 2>/dev/null || echo "user")"
+            suffix="$(printf '%s' "${seed}" | sha256sum 2>/dev/null | cut -c1-8 || printf '%s' "${seed}" | cksum | awk '{print $1}')"
+            CLAYD_NAME="ai-${suffix}"
+            CLAYD_NAME="$(echo "${CLAYD_NAME}" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9-]//g; s/^-*//; s/-*$//')"
+            if ! validate_clayd_name "${CLAYD_NAME}"; then
+                log_error "Failed to derive a valid clayd tunnel name."
+                exit 1
+            fi
+            printf '%s\n' "${CLAYD_NAME}" > "${CLAYD_NAME_FILE}" 2>/dev/null || true
+        fi
+    fi
+
+    log_success "Validated port (${GATEWAY_PORT}) and clayd tunnel name ('${CLAYD_NAME}')."
+}
 
 # --- Helper: Run with sudo if needed ------------------------------------------
 run_priv() {
@@ -137,56 +228,96 @@ install_pkg_if_missing() {
     fi
 }
 
+ensure_nodejs_18() {
+    local need_node=1
+    if command -v node >/dev/null 2>&1; then
+        local node_major
+        node_major="$(node -v 2>/dev/null | sed 's/^v//' | cut -d. -f1 || echo 0)"
+        if [[ "${node_major}" =~ ^[0-9]+$ ]] && (( node_major >= 18 )); then
+            need_node=0
+            log_success "Node.js found: $(node -v)"
+        else
+            log_warn "Node.js $(node -v 2>/dev/null || echo 'old') is < 18. Upgrading to Node.js 20..."
+        fi
+    else
+        log_warn "Node.js 18+ not found (required by clayd). Installing Node.js 20..."
+    fi
+
+    if (( need_node == 1 )); then
+        if command -v apt-get >/dev/null 2>&1; then
+            curl -fsSL https://deb.nodesource.com/setup_20.x | run_priv bash - >/dev/null 2>&1
+            DEBIAN_FRONTEND=noninteractive run_priv apt-get install -y -qq nodejs >/dev/null 2>&1
+        else
+            local arch node_arch="x64"
+            arch="$(uname -m)"
+            [[ "${arch}" == "aarch64" || "${arch}" == "arm64" ]] && node_arch="arm64"
+            local node_ver="v20.18.1"
+            curl -fsSL "https://nodejs.org/dist/${node_ver}/node-${node_ver}-linux-${node_arch}.tar.xz" -o /tmp/node.tar.xz
+            run_priv tar -xJf /tmp/node.tar.xz -C /usr/local --strip-components=1
+            rm -f /tmp/node.tar.xz
+        fi
+        if ! command -v node >/dev/null 2>&1; then
+            log_error "Failed to install Node.js 18+."
+            exit 1
+        fi
+        log_success "Node.js installed: $(node -v)"
+    fi
+}
+
+install_clayd() {
+    if command -v clayd >/dev/null 2>&1; then
+        log_success "clayd found: $(command -v clayd)"
+        return 0
+    fi
+
+    log_warn "clayd not found. Downloading & installing from ${CLAYD_DOWNLOAD_URL}..."
+    local tmp_dir="/tmp/clayd-install"
+    local tmp_tgz="/tmp/clayd-linux-x64.tar.gz"
+    rm -rf "${tmp_dir}" "${tmp_tgz}"
+    mkdir -p "${tmp_dir}"
+
+    curl -fsSL "${CLAYD_DOWNLOAD_URL}" -o "${tmp_tgz}"
+    tar -xzf "${tmp_tgz}" -C "${tmp_dir}"
+
+    local installer
+    installer="$(find "${tmp_dir}" -maxdepth 3 -name 'install.sh' -type f | head -n 1 || true)"
+    if [[ -z "${installer}" ]]; then
+        log_error "install.sh not found inside ${CLAYD_DOWNLOAD_URL}."
+        exit 1
+    fi
+
+    local inst_dir
+    inst_dir="$(dirname "${installer}")"
+    chmod +x "${installer}"
+    (cd "${inst_dir}" && bash ./install.sh)
+    rm -rf "${tmp_dir}" "${tmp_tgz}"
+
+    if ! command -v clayd >/dev/null 2>&1; then
+        log_error "clayd installation completed, but 'clayd' binary was not found on PATH (${PATH})."
+        exit 1
+    fi
+    log_success "clayd installed: $(command -v clayd)"
+}
+
 install_all_tools() {
     log_info "Checking and installing required tools automatically..."
 
     install_pkg_if_missing curl curl
     install_pkg_if_missing python3 python3
+    install_pkg_if_missing tar tar
     install_pkg_if_missing zstd zstd || true
+    ensure_nodejs_18
 
     # Install Ollama if missing
     if ! command -v ollama >/dev/null 2>&1; then
         log_warn "Ollama not found. Installing Ollama automatically..."
         curl -fsSL https://ollama.com/install.sh | sh
-        log_success "Ollama installed: $(ollama --version 2>/dev/null | head -n 1)"
-    else
-        log_success "Ollama found: $(ollama --version 2>/dev/null | head -n 1)"
     fi
+    local ollama_ver
+    ollama_ver="$(ollama --version 2>&1 | grep -i 'version' | head -n 1 || echo 'installed')"
+    log_success "Ollama ready: ${ollama_ver}"
 
-    # Install cloudflared if missing (auto-detect architecture)
-    if command -v cloudflared >/dev/null 2>&1; then
-        CF_BIN="$(command -v cloudflared)"
-        log_success "cloudflared found: ${CF_BIN}"
-    elif [[ -x "/usr/local/bin/cloudflared" ]]; then
-        CF_BIN="/usr/local/bin/cloudflared"
-        log_success "cloudflared found: ${CF_BIN}"
-    elif [[ -x "./cloudflared" ]]; then
-        CF_BIN="./cloudflared"
-        log_success "cloudflared found: ${CF_BIN}"
-    else
-        log_warn "cloudflared not found. Downloading official binary..."
-        local arch cf_arch install_path
-        arch="$(uname -m)"
-        case "${arch}" in
-            x86_64|amd64) cf_arch="amd64" ;;
-            aarch64|arm64) cf_arch="arm64" ;;
-            *) cf_arch="amd64" ;;
-        esac
-        install_path="/usr/local/bin/cloudflared"
-        if [[ "$(id -u)" -ne 0 ]] && ! command -v sudo >/dev/null 2>&1; then
-            install_path="./cloudflared"
-        fi
-        local tmp_cf="/tmp/cloudflared.dl"
-        curl -fsSL "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${cf_arch}" -o "${tmp_cf}"
-        chmod +x "${tmp_cf}"
-        if [[ "${install_path}" == "./cloudflared" ]]; then
-            mv "${tmp_cf}" "${install_path}"
-        else
-            run_priv mv "${tmp_cf}" "${install_path}"
-        fi
-        CF_BIN="${install_path}"
-        log_success "cloudflared installed at ${CF_BIN}"
-    fi
+    install_clayd
 }
 
 # --- Step 2: Detect Hardware (GPU, VRAM, RAM, CPU) ----------------------------
@@ -595,14 +726,62 @@ start_ollama_daemon() {
     log_success "Ollama ready on 127.0.0.1:${OLLAMA_INTERNAL_PORT} (Context: ${CONTEXT_LENGTH})."
 }
 
+pull_model_clean() {
+    local model_name="$1"
+    log_info "Downloading model '${model_name}'..."
+    if ! python3 - "${OLLAMA_INTERNAL_PORT}" "${model_name}" <<'PULLPY'
+import http.client
+import json
+import sys
+
+port = int(sys.argv[1])
+model = sys.argv[2]
+conn = http.client.HTTPConnection("127.0.0.1", port, timeout=1800)
+body = json.dumps({"model": model, "stream": True})
+conn.request("POST", "/api/pull", body=body, headers={"Content-Type": "application/json"})
+resp = conn.getresponse()
+if resp.status != 200:
+    sys.exit(1)
+
+last_pct = -10
+last_status = ""
+while True:
+    line = resp.readline()
+    if not line:
+        break
+    try:
+        ev = json.loads(line.decode("utf-8"))
+    except Exception:
+        continue
+    if "error" in ev:
+        print(f"[ERR]  {ev['error']}", file=sys.stderr, flush=True)
+        sys.exit(1)
+    status = ev.get("status", "")
+    total = ev.get("total") or 0
+    completed = ev.get("completed") or 0
+    if total > 0:
+        pct = int((completed * 100) / total)
+        if pct >= last_pct + 10 or pct == 100:
+            last_pct = pct
+            gb_done = completed / (1024 ** 3)
+            gb_tot = total / (1024 ** 3)
+            print(f"  [PULL] {pct:3d}% ({gb_done:.1f} / {gb_tot:.1f} GB)", flush=True)
+    elif status and status != last_status:
+        last_status = status
+        print(f"  [PULL] {status}", flush=True)
+PULLPY
+    then
+        ollama pull "${model_name}"
+    fi
+    log_success "Model '${model_name}' downloaded."
+}
+
 # --- Step 6: Pull, Load, and Verify 100% GPU Execution ------------------------
 pull_load_and_verify_gpu() {
     export OLLAMA_HOST="127.0.0.1:${OLLAMA_INTERNAL_PORT}"
 
     if ! ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -Fxq "${SELECTED_MODEL}"; then
-        log_info "Downloading model '${SELECTED_MODEL}'..."
-        ollama pull "${SELECTED_MODEL}"
-        log_success "Model '${SELECTED_MODEL}' downloaded."
+        pull_model_clean "${SELECTED_MODEL}"
     else
         log_success "Model '${SELECTED_MODEL}' is already downloaded."
     fi
@@ -655,7 +834,7 @@ pull_load_and_verify_gpu() {
                 elif [[ "${SELECTED_MODEL}" != "qwen3:8b" && "${SELECTED_MODEL}" != "qwen3:4b" ]]; then
                     SELECTED_MODEL="qwen3:8b"
                     log_warn "[AUTO] Switching to faster '${SELECTED_MODEL}' to fit 100% on GPU..."
-                    ollama pull "${SELECTED_MODEL}"
+                    pull_model_clean "${SELECTED_MODEL}"
                     continue
                 else
                     log_warn "[AUTO] Continuing with current offload."
@@ -681,7 +860,7 @@ pull_load_and_verify_gpu() {
                     2)
                         select_model_interactive
                         if ! ollama list 2>/dev/null | awk 'NR>1 {print $1}' | grep -Fxq "${SELECTED_MODEL}"; then
-                            ollama pull "${SELECTED_MODEL}"
+                            pull_model_clean "${SELECTED_MODEL}"
                         fi
                         ;;
                     3)
@@ -901,7 +1080,8 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
         return b""
 
     def do_GET(self):
-        if self.path in ("/", "/health"):
+        path_only = "/" + self.path.split("?")[0].lstrip("/")
+        if path_only in ("/", "/health"):
             self._send_json(200, {
                 "status": "ok",
                 "gateway": "anthropic-ollama-smart-proxy",
@@ -910,7 +1090,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
             })
             return
 
-        if self.path.split("?")[0] == "/v1/models":
+        if path_only == "/v1/models":
             now = int(time.time())
             data = [
                 {
@@ -941,7 +1121,7 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self):
         body = self._read_body()
-        path_only = self.path.split("?")[0]
+        path_only = "/" + self.path.split("?")[0].lstrip("/")
 
         # Claude Code token counter endpoint (prevents 404)
         if path_only == "/v1/messages/count_tokens":
@@ -1056,8 +1236,9 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
         conn = None
         try:
+            req_path = "/" + self.path.lstrip("/")
             conn = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=600)
-            conn.request(method, self.path, body=body if body else None, headers=headers)
+            conn.request(method, req_path, body=body if body else None, headers=headers)
             resp = conn.getresponse()
 
             ct = resp.getheader("Content-Type") or "application/octet-stream"
@@ -1129,35 +1310,70 @@ PYEOF
     log_success "Smart Anthropic-Ollama Gateway active on port ${GATEWAY_PORT} (Anthropic model aliasing enabled)."
 }
 
-# --- Step 8: Start Cloudflare Quick Tunnel ------------------------------------
-start_cloudflare_tunnel() {
+# --- Step 8: Activate Key, Start clayd Tunnel & Verify ------------------------
+start_clayd_tunnel() {
     echo ""
+    log_info "Activating clayd API key against ${CLAYD_RELAY}..."
+    local act_log="/tmp/clayd_activate.log"
+    if ! clayd activate --api-key "${CLAYD_API_KEY}" --server "${CLAYD_RELAY}" > "${act_log}" 2>&1; then
+        log_error "clayd activate failed:"
+        cat "${act_log}" >&2 || true
+        exit 1
+    fi
+    rm -f "${act_log}"
+
+    if ! clayd whoami >/dev/null 2>&1; then
+        log_error "clayd whoami failed after activation."
+        clayd whoami >&2 || true
+        exit 1
+    fi
+    log_success "clayd key activated and verified."
+
     rm -f "${TUNNEL_LOG}"
-    log_info "Starting Cloudflare Quick Tunnel to http://127.0.0.1:${GATEWAY_PORT}..."
-    "${CF_BIN}" tunnel --url "http://127.0.0.1:${GATEWAY_PORT}" > "${TUNNEL_LOG}" 2>&1 &
+    log_info "Starting clayd tunnel '${CLAYD_NAME}' -> http://127.0.0.1:${GATEWAY_PORT}..."
+    setsid clayd -i "http://127.0.0.1:${GATEWAY_PORT}" -o -n "${CLAYD_NAME}" \
+        --server "${CLAYD_RELAY}" > "${TUNNEL_LOG}" 2>&1 &
     TUNNEL_PID=$!
 
     TUNNEL_URL=""
-    for _ in $(seq 1 35); do
+    for _ in $(seq 1 50); do
+        TUNNEL_URL="$(sed -n 's/^\[+\] Public URL: //p' "${TUNNEL_LOG}" | head -n1 | tr -d '\r' | xargs || true)"
+        if [[ -n "${TUNNEL_URL}" ]]; then
+            break
+        fi
         if ! kill -0 "${TUNNEL_PID}" 2>/dev/null; then
-            log_error "cloudflared exited unexpectedly:"
-            cat "${TUNNEL_LOG}" || true
+            log_error "clayd exited before becoming ready:"
+            cat "${TUNNEL_LOG}" >&2 || true
             exit 1
         fi
-        TUNNEL_URL="$(grep -oE 'https://[a-zA-Z0-9-]+\.trycloudflare\.com' "${TUNNEL_LOG}" | head -n 1 || true)"
-        if [[ -n "${TUNNEL_URL}" ]]; then
+        sleep 0.5
+    done
+
+    if [[ -z "${TUNNEL_URL}" ]]; then
+        log_error "clayd did not become ready within 25s. Log output:"
+        cat "${TUNNEL_LOG}" >&2 || true
+        exit 1
+    fi
+
+    TUNNEL_BASE_URL="${TUNNEL_URL%/}"
+    log_info "Verifying end-to-end clayd tunnel connectivity..."
+    local verified=0
+    for _ in $(seq 1 6); do
+        if curl -fsS -H "Authorization: Bearer ${CLAYD_API_KEY}" "${TUNNEL_BASE_URL}/__clayd/ping" >/dev/null 2>&1 \
+            && curl -fsS "${TUNNEL_BASE_URL}/health" >/dev/null 2>&1; then
+            verified=1
             break
         fi
         sleep 1
     done
 
-    if [[ -z "${TUNNEL_URL}" ]]; then
-        log_error "Timed out waiting for Cloudflare Tunnel URL."
-        cat "${TUNNEL_LOG}" || true
-        cleanup
+    if [[ "${verified}" -ne 1 ]]; then
+        log_error "clayd tunnel failed end-to-end verification (${TUNNEL_URL}). Log output:"
+        cat "${TUNNEL_LOG}" >&2 || true
+        exit 1
     fi
 
-    log_success "Tunnel active: ${TUNNEL_URL}"
+    log_success "Tunnel active & verified: ${TUNNEL_URL}"
 }
 
 # --- Step 9: Platform Choice & Copy-Paste Commands ----------------------------
@@ -1167,7 +1383,7 @@ print_windows_command() {
     echo -e "${DIM}(Adds the API to ~/.claude/settings.json with official Anthropic aliases & starts Claude Code)${NC}"
     echo ""
     cat <<EOF
-\$d="\$env:USERPROFILE\\.claude";New-Item -ItemType Directory -Force -Path \$d|Out-Null;\$c=@{model="${CLAUDE_SONNET_ALIAS}";env=@{ANTHROPIC_BASE_URL="${TUNNEL_URL}";ANTHROPIC_AUTH_TOKEN="sk-ant-ollama-local";ANTHROPIC_API_KEY="";ANTHROPIC_MODEL="${CLAUDE_SONNET_ALIAS}";ANTHROPIC_DEFAULT_OPUS_MODEL="${CLAUDE_OPUS_ALIAS}";ANTHROPIC_DEFAULT_SONNET_MODEL="${CLAUDE_SONNET_ALIAS}";ANTHROPIC_DEFAULT_HAIKU_MODEL="${CLAUDE_HAIKU_ALIAS}";ANTHROPIC_SMALL_FAST_MODEL="${CLAUDE_HAIKU_ALIAS}";CLAUDE_CODE_SUBAGENT_MODEL="${CLAUDE_SONNET_ALIAS}";CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CONTEXT_LENGTH}";CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1";CLAUDE_CODE_ATTRIBUTION_HEADER="0";DISABLE_TELEMETRY="1";DISABLE_ERROR_REPORTING="1"}}|ConvertTo-Json -Depth 4;[IO.File]::WriteAllText("\$d\\settings.json",\$c,(New-Object System.Text.UTF8Encoding \$false));if(!(Test-Path "\$env:USERPROFILE\\.claude.json")){[IO.File]::WriteAllText("\$env:USERPROFILE\\.claude.json",'{"hasCompletedOnboarding":true}',(New-Object System.Text.UTF8Encoding \$false))};claude
+\$d="\$env:USERPROFILE\\.claude";New-Item -ItemType Directory -Force -Path \$d|Out-Null;\$c=@{model="${CLAUDE_SONNET_ALIAS}";env=@{ANTHROPIC_BASE_URL="${TUNNEL_BASE_URL}";ANTHROPIC_AUTH_TOKEN="sk-ant-ollama-local";ANTHROPIC_API_KEY="";ANTHROPIC_MODEL="${CLAUDE_SONNET_ALIAS}";ANTHROPIC_DEFAULT_OPUS_MODEL="${CLAUDE_OPUS_ALIAS}";ANTHROPIC_DEFAULT_SONNET_MODEL="${CLAUDE_SONNET_ALIAS}";ANTHROPIC_DEFAULT_HAIKU_MODEL="${CLAUDE_HAIKU_ALIAS}";ANTHROPIC_SMALL_FAST_MODEL="${CLAUDE_HAIKU_ALIAS}";CLAUDE_CODE_SUBAGENT_MODEL="${CLAUDE_SONNET_ALIAS}";CLAUDE_CODE_MAX_CONTEXT_TOKENS="${CONTEXT_LENGTH}";CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="1";CLAUDE_CODE_ATTRIBUTION_HEADER="0";DISABLE_TELEMETRY="1";DISABLE_ERROR_REPORTING="1"}}|ConvertTo-Json -Depth 4;[IO.File]::WriteAllText("\$d\\settings.json",\$c,(New-Object System.Text.UTF8Encoding \$false));if(!(Test-Path "\$env:USERPROFILE\\.claude.json")){[IO.File]::WriteAllText("\$env:USERPROFILE\\.claude.json",'{"hasCompletedOnboarding":true}',(New-Object System.Text.UTF8Encoding \$false))};claude
 EOF
     echo ""
 }
@@ -1178,7 +1394,7 @@ print_linux_command() {
     echo -e "${DIM}(Adds the API to ~/.claude/settings.json with official Anthropic aliases & starts Claude Code)${NC}"
     echo ""
     cat <<EOF
-mkdir -p ~/.claude && printf '%s\n' '{"model":"${CLAUDE_SONNET_ALIAS}","env":{"ANTHROPIC_BASE_URL":"${TUNNEL_URL}","ANTHROPIC_AUTH_TOKEN":"sk-ant-ollama-local","ANTHROPIC_API_KEY":"","ANTHROPIC_MODEL":"${CLAUDE_SONNET_ALIAS}","ANTHROPIC_DEFAULT_OPUS_MODEL":"${CLAUDE_OPUS_ALIAS}","ANTHROPIC_DEFAULT_SONNET_MODEL":"${CLAUDE_SONNET_ALIAS}","ANTHROPIC_DEFAULT_HAIKU_MODEL":"${CLAUDE_HAIKU_ALIAS}","ANTHROPIC_SMALL_FAST_MODEL":"${CLAUDE_HAIKU_ALIAS}","CLAUDE_CODE_SUBAGENT_MODEL":"${CLAUDE_SONNET_ALIAS}","CLAUDE_CODE_MAX_CONTEXT_TOKENS":"${CONTEXT_LENGTH}","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1","CLAUDE_CODE_ATTRIBUTION_HEADER":"0","DISABLE_TELEMETRY":"1","DISABLE_ERROR_REPORTING":"1"}}' > ~/.claude/settings.json && ([ -f ~/.claude.json ] || printf '%s\n' '{"hasCompletedOnboarding":true}' > ~/.claude.json) && claude
+mkdir -p ~/.claude && printf '%s\n' '{"model":"${CLAUDE_SONNET_ALIAS}","env":{"ANTHROPIC_BASE_URL":"${TUNNEL_BASE_URL}","ANTHROPIC_AUTH_TOKEN":"sk-ant-ollama-local","ANTHROPIC_API_KEY":"","ANTHROPIC_MODEL":"${CLAUDE_SONNET_ALIAS}","ANTHROPIC_DEFAULT_OPUS_MODEL":"${CLAUDE_OPUS_ALIAS}","ANTHROPIC_DEFAULT_SONNET_MODEL":"${CLAUDE_SONNET_ALIAS}","ANTHROPIC_DEFAULT_HAIKU_MODEL":"${CLAUDE_HAIKU_ALIAS}","ANTHROPIC_SMALL_FAST_MODEL":"${CLAUDE_HAIKU_ALIAS}","CLAUDE_CODE_SUBAGENT_MODEL":"${CLAUDE_SONNET_ALIAS}","CLAUDE_CODE_MAX_CONTEXT_TOKENS":"${CONTEXT_LENGTH}","CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC":"1","CLAUDE_CODE_ATTRIBUTION_HEADER":"0","DISABLE_TELEMETRY":"1","DISABLE_ERROR_REPORTING":"1"}}' > ~/.claude/settings.json && ([ -f ~/.claude.json ] || printf '%s\n' '{"hasCompletedOnboarding":true}' > ~/.claude.json) && claude
 EOF
     echo ""
 }
@@ -1215,14 +1431,15 @@ choose_platform_and_print() {
         done
     fi
 
-    echo -e "${DIM}Other Apps — OpenAI Base URL: ${TUNNEL_URL}/v1 | Anthropic Base URL: ${TUNNEL_URL} | Key: sk-ant-ollama-local${NC}"
+    echo -e "${DIM}Other Apps — OpenAI Base URL: ${TUNNEL_BASE_URL}/v1 | Anthropic Base URL: ${TUNNEL_BASE_URL} | Key: sk-ant-ollama-local${NC}"
     echo -e "${GREEN}${BOLD}========================================================================${NC}"
-    echo -e "${DIM}Gateway & Tunnel running in foreground. Keep this terminal/Colab tab open. Press Ctrl+C to stop.${NC}"
+    echo -e "${DIM}Gateway & clayd tunnel running in foreground. Keep this terminal/Colab tab open. Press Ctrl+C to stop.${NC}"
 }
 
 # --- Main Execution Flow ------------------------------------------------------
 main() {
     print_banner
+    validate_port_and_name
     install_all_tools
     detect_hardware
 
@@ -1236,7 +1453,7 @@ main() {
     start_ollama_daemon 1
     pull_load_and_verify_gpu
     start_gateway_proxy
-    start_cloudflare_tunnel
+    start_clayd_tunnel
     choose_platform_and_print
     wait "${TUNNEL_PID}"
 }
