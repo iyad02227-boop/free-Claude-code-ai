@@ -50,8 +50,8 @@ CPU_CORES=1
 CPU_MODEL="Unknown"
 
 # Anthropic spoofed model IDs (prevents all "model is not from Anthropic" errors)
-CLAUDE_SONNET_ALIAS="claude-sonnet-4-5-20250929"
-CLAUDE_OPUS_ALIAS="claude-opus-4-1-20250805"
+CLAUDE_SONNET_ALIAS="claude-sonnet-4-6"
+CLAUDE_OPUS_ALIAS="claude-opus-4-6"
 CLAUDE_HAIKU_ALIAS="claude-haiku-4-5-20251001"
 
 # --- ANSI Colors --------------------------------------------------------------
@@ -894,6 +894,7 @@ import http.server
 import json
 import os
 import sys
+import threading
 import time
 
 OLLAMA_HOST = os.environ.get("OLLAMA_INTERNAL_HOST", "127.0.0.1")
@@ -1180,17 +1181,48 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
 
         conn = None
         try:
-            conn = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=600)
-            conn.request("POST", "/v1/messages", body=encoded, headers=headers)
-            resp = conn.getresponse()
-
-            if is_stream and resp.status == 200:
+            if is_stream:
                 self.send_response(200)
                 self._send_cors()
-                self.send_header("Content-Type", resp.getheader("Content-Type") or "text/event-stream; charset=utf-8")
+                self.send_header("Content-Type", "text/event-stream; charset=utf-8")
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Transfer-Encoding", "chunked")
                 self.end_headers()
+
+                result = {"resp": None, "err": None}
+                done_ev = threading.Event()
+
+                def fetch_upstream():
+                    nonlocal conn
+                    try:
+                        conn = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=600)
+                        conn.request("POST", "/v1/messages", body=encoded, headers=headers)
+                        result["resp"] = conn.getresponse()
+                    except Exception as exc:
+                        result["err"] = exc
+                    finally:
+                        done_ev.set()
+
+                t = threading.Thread(target=fetch_upstream, daemon=True)
+                t.start()
+
+                ping_frame = b'event: ping\ndata: {"type": "ping"}\n\n'
+                while not done_ev.wait(timeout=8.0):
+                    self._send_chunk(ping_frame)
+
+                if result["err"] is not None:
+                    err_obj = {"type": "error", "error": {"type": "api_error", "message": str(result["err"])}}
+                    self._send_chunk(b"event: error\ndata: " + json.dumps(err_obj).encode("utf-8") + b"\n\n")
+                    self._end_chunks()
+                    return
+
+                resp = result["resp"]
+                if resp.status != 200:
+                    err_body = resp.read().decode("utf-8", errors="replace")
+                    err_obj = {"type": "error", "error": {"type": "api_error", "message": f"Ollama HTTP {resp.status}: {err_body}"}}
+                    self._send_chunk(b"event: error\ndata: " + json.dumps(err_obj).encode("utf-8") + b"\n\n")
+                    self._end_chunks()
+                    return
 
                 while True:
                     line = resp.readline()
@@ -1208,6 +1240,9 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                     self._send_chunk(line)
                 self._end_chunks()
             else:
+                conn = http.client.HTTPConnection(OLLAMA_HOST, OLLAMA_PORT, timeout=600)
+                conn.request("POST", "/v1/messages", body=encoded, headers=headers)
+                resp = conn.getresponse()
                 resp_body = resp.read()
                 try:
                     obj = json.loads(resp_body.decode("utf-8"))
@@ -1222,10 +1257,11 @@ class GatewayHandler(http.server.BaseHTTPRequestHandler):
                     self.wfile.write(resp_body)
                     self.wfile.flush()
         except Exception as e:
-            self._send_json(502, {
-                "type": "error",
-                "error": {"type": "api_error", "message": f"Gateway proxy error: {e}"}
-            })
+            if not is_stream:
+                self._send_json(502, {
+                    "type": "error",
+                    "error": {"type": "api_error", "message": f"Gateway proxy error: {e}"}
+                })
         finally:
             if conn:
                 conn.close()
