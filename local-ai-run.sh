@@ -271,16 +271,22 @@ install_clayd() {
     fi
 
     log_warn "clayd not found. Downloading & installing from ${CLAYD_DOWNLOAD_URL}..."
-    local tmp_dir="/tmp/clayd-install"
+    local install_root="${HOME}/.local/share/clayd"
     local tmp_tgz="/tmp/clayd-linux-x64.tar.gz"
-    rm -rf "${tmp_dir}" "${tmp_tgz}"
-    mkdir -p "${tmp_dir}"
+    rm -rf "${install_root}" "${tmp_tgz}"
+    mkdir -p "${install_root}"
+
+    # Remove dangling symlink if a previous temp install left one behind
+    if [[ -L "${HOME}/.local/bin/clayd" && ! -e "${HOME}/.local/bin/clayd" ]]; then
+        rm -f "${HOME}/.local/bin/clayd"
+    fi
 
     curl -fsSL "${CLAYD_DOWNLOAD_URL}" -o "${tmp_tgz}"
-    tar -xzf "${tmp_tgz}" -C "${tmp_dir}"
+    tar -xzf "${tmp_tgz}" -C "${install_root}"
+    rm -f "${tmp_tgz}"
 
     local installer
-    installer="$(find "${tmp_dir}" -maxdepth 3 -name 'install.sh' -type f | head -n 1 || true)"
+    installer="$(find "${install_root}" -maxdepth 3 -name 'install.sh' -type f | head -n 1 || true)"
     if [[ -z "${installer}" ]]; then
         log_error "install.sh not found inside ${CLAYD_DOWNLOAD_URL}."
         exit 1
@@ -290,7 +296,7 @@ install_clayd() {
     inst_dir="$(dirname "${installer}")"
     chmod +x "${installer}"
     (cd "${inst_dir}" && bash ./install.sh)
-    rm -rf "${tmp_dir}" "${tmp_tgz}"
+    hash -r
 
     if ! command -v clayd >/dev/null 2>&1; then
         log_error "clayd installation completed, but 'clayd' binary was not found on PATH (${PATH})."
@@ -314,7 +320,7 @@ install_all_tools() {
         curl -fsSL https://ollama.com/install.sh | sh
     fi
     local ollama_ver
-    ollama_ver="$(ollama --version 2>&1 | grep -i 'version' | head -n 1 || echo 'installed')"
+    ollama_ver="$(ollama --version 2>&1 | grep -i 'version' | head -n 1 | sed 's/^Warning: //' || echo 'installed')"
     log_success "Ollama ready: ${ollama_ver}"
 
     install_clayd
